@@ -62,15 +62,21 @@ jobs:
             "$SDKMGR" "build-tools;35.0.0"
           fi
 
-          if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
-            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          if [[ -n "${ANDROID_NDK_ROOT:-}" && -d "${ANDROID_NDK_ROOT:-}" ]]; then
+            NDK_DIR="$ANDROID_NDK_ROOT"
+          elif [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
+            NDK_DIR="$ANDROID_NDK_LATEST_HOME"
           elif [[ -d "$SDK_DIR/ndk" && -n "$(ls -A "$SDK_DIR/ndk")" ]]; then
             NDK_VER="$(ls -1 "$SDK_DIR/ndk" | sort -V | tail -n 1)"
-            echo "ANDROID_NDK_HOME=$SDK_DIR/ndk/$NDK_VER" >> "$GITHUB_ENV"
+            NDK_DIR="$SDK_DIR/ndk/$NDK_VER"
           else
             "$SDKMGR" "ndk;27.2.12479018"
-            echo "ANDROID_NDK_HOME=$SDK_DIR/ndk/27.2.12479018" >> "$GITHUB_ENV"
+            NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
           fi
+          echo "Using NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Run Rust core unit tests (host)
         if: matrix.abi == 'arm64-v8a'

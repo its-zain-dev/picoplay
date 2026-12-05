@@ -29,6 +29,11 @@ OUT_DIR="$ROOT_DIR/target/apk/$ABI"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/res_compiled" "$OUT_DIR/stage/lib/$ABI"
 
+if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+  export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+  export ANDROID_NDK="$ANDROID_NDK_HOME"
+fi
+
 echo "==> Building Rust cdylib ($ABI, API $API_LEVEL)..."
 cargo ndk -t "$ABI" -p "$API_LEVEL" build --release --lib
 
