@@ -3,13 +3,14 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_ALAC, CODEC_ID_FLAC};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, StandardTag};
 
-use super::{TrackInfo, is_supported_audio_extension};
+use super::{TrackInfo, is_lossless_extension, is_supported_audio_extension};
 
 pub enum ScanEvent {
     Batch(Vec<TrackInfo>),
@@ -25,7 +26,14 @@ pub fn default_scan_roots(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
     #[cfg(target_os = "android")]
     {
         if let Some(ext) = crate::android::external_storage_dir() {
-            for sub in ["Music", "Download", "Downloads", "Audio", "Podcasts", "Recordings"] {
+            for sub in [
+                "Music",
+                "Download",
+                "Downloads",
+                "Audio",
+                "Podcasts",
+                "Recordings",
+            ] {
                 roots.push(ext.join(sub));
             }
             roots.push(ext);
@@ -121,7 +129,14 @@ fn walk_dir(
         if path.is_dir() {
             if matches!(
                 name_str.as_ref(),
-                "Android" | "DCIM" | "Pictures" | "Movies" | "Alarms" | "Notifications" | "cache"
+                "Android"
+                    | "DCIM"
+                    | "Pictures"
+                    | "Movies"
+                    | "Alarms"
+                    | "Notifications"
+                    | "Ringtones"
+                    | "cache"
             ) {
                 continue;
             }
@@ -139,13 +154,14 @@ fn walk_dir(
         if !seen_files.insert(canon_file) {
             continue;
         }
-        let info = probe_track_info(&file_path);
-        *total += 1;
-        batch.push(info);
-        if batch.len() >= 16 {
-            let chunk = std::mem::replace(batch, Vec::with_capacity(24));
-            if tx.send(ScanEvent::Batch(chunk)).is_err() {
-                return;
+        if let Some(info) = probe_track_info(&file_path) {
+            *total += 1;
+            batch.push(info);
+            if batch.len() >= 16 {
+                let chunk = std::mem::replace(batch, Vec::with_capacity(24));
+                if tx.send(ScanEvent::Batch(chunk)).is_err() {
+                    return;
+                }
             }
         }
     }
@@ -155,7 +171,11 @@ fn walk_dir(
     }
 }
 
-pub fn probe_track_info(path: &Path) -> TrackInfo {
+pub fn probe_track_info(path: &Path) -> Option<TrackInfo> {
+    if !is_supported_audio_extension(path) {
+        return None;
+    }
+
     let fallback_title = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -176,6 +196,9 @@ pub fn probe_track_info(path: &Path) -> TrackInfo {
         .to_ascii_uppercase();
 
     let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if file_size_bytes < 1024 {
+        return None;
+    }
 
     let mut track_info = TrackInfo {
         path: path.to_path_buf(),
@@ -184,14 +207,16 @@ pub fn probe_track_info(path: &Path) -> TrackInfo {
         artist: String::new(),
         album: String::new(),
         duration_secs: 0.0,
+        is_lossless: is_lossless_extension(&ext_label),
         format_label: ext_label,
         sample_rate: 0,
+        bits_per_sample: 0,
         channels: 2,
         file_size_bytes,
     };
 
     let Ok(file) = File::open(path) else {
-        return track_info;
+        return None;
     };
 
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -205,30 +230,53 @@ pub fn probe_track_info(path: &Path) -> TrackInfo {
 
     let Ok(mut format) = symphonia::default::get_probe().probe(&hint, mss, fmt_opts, meta_opts)
     else {
-        return track_info;
+        return Some(track_info);
     };
 
-    if let Some(track) = format
+    // Strictly reject any file containing a video track (e.g. misnamed video container).
+    if format
+        .tracks()
+        .iter()
+        .any(|t| t.track_type() == Some(TrackType::Video))
+    {
+        return None;
+    }
+
+    let audio_track = format
         .tracks()
         .iter()
         .find(|t| t.track_type() == Some(TrackType::Audio))
-        .or_else(|| format.tracks().first())
-    {
-        if let Some(CodecParameters::Audio(audio_params)) = &track.codec_params {
-            if let Some(sr) = audio_params.sample_rate {
-                track_info.sample_rate = sr;
+        .or_else(|| format.tracks().first())?;
+
+    if let Some(CodecParameters::Audio(audio_params)) = &audio_track.codec_params {
+        if let Some(sr) = audio_params.sample_rate {
+            track_info.sample_rate = sr;
+        }
+        if let Some(bps) = audio_params
+            .bits_per_sample
+            .or(audio_params.bits_per_coded_sample)
+        {
+            track_info.bits_per_sample = bps as u16;
+        }
+        if let Some(ch) = &audio_params.channels {
+            track_info.channels = ch.count() as u16;
+        }
+        if audio_params.codec == CODEC_ID_FLAC {
+            track_info.format_label = "FLAC".to_string();
+            track_info.is_lossless = true;
+        } else if audio_params.codec == CODEC_ID_ALAC {
+            track_info.format_label = "ALAC".to_string();
+            track_info.is_lossless = true;
+        }
+
+        if let (Some(tb), Some(frames)) = (audio_track.time_base, audio_track.num_frames) {
+            if let Some(t) = tb.calc_duration(frames.into()) {
+                track_info.duration_secs = t.as_secs_f64();
             }
-            if let Some(ch) = &audio_params.channels {
-                track_info.channels = ch.count() as u16;
-            }
-            if let (Some(tb), Some(frames)) = (track.time_base, track.num_frames) {
-                if let Some(t) = tb.calc_duration(frames.into()) {
-                    track_info.duration_secs = t.as_secs_f64();
-                }
-            } else if let (Some(sr), Some(frames)) = (audio_params.sample_rate, track.num_frames) {
-                if sr > 0 {
-                    track_info.duration_secs = frames as f64 / sr as f64;
-                }
+        } else if let (Some(sr), Some(frames)) = (audio_params.sample_rate, audio_track.num_frames)
+        {
+            if sr > 0 {
+                track_info.duration_secs = frames as f64 / sr as f64;
             }
         }
     }
@@ -255,5 +303,5 @@ pub fn probe_track_info(path: &Path) -> TrackInfo {
         }
     }
 
-    track_info
+    Some(track_info)
 }

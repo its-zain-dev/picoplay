@@ -11,11 +11,13 @@ use super::SpscRingBuffer;
 pub struct AndroidAudioOutput {
     stream: AudioStream,
     sample_rate: u32,
+    requested_rate: u32,
     disconnected: Arc<AtomicBool>,
 }
 
 impl AndroidAudioOutput {
     pub fn open(
+        desired_sample_rate: u32,
         ring: Arc<SpscRingBuffer>,
         is_playing: Arc<AtomicBool>,
         volume_bits: Arc<AtomicU32>,
@@ -26,7 +28,7 @@ impl AndroidAudioOutput {
         let channels_atomic = Arc::new(AtomicUsize::new(2));
         let channels_cb = Arc::clone(&channels_atomic);
 
-        let stream = AudioStreamBuilder::new()
+        let mut builder = AudioStreamBuilder::new()
             .map_err(|e| format!("AAudio builder failed: {e}"))?
             .direction(AudioDirection::Output)
             .sharing_mode(AudioSharingMode::Shared)
@@ -34,7 +36,13 @@ impl AndroidAudioOutput {
             .usage(AudioUsage::Media)
             .content_type(AudioContentType::Music)
             .format(AudioFormat::PCM_Float)
-            .channel_count(2)
+            .channel_count(2);
+
+        if (8_000..=192_000).contains(&desired_sample_rate) {
+            builder = builder.sample_rate(desired_sample_rate as i32);
+        }
+
+        let stream = builder
             .data_callback(Box::new(move |_stream, audio_data, num_frames| {
                 let frames = num_frames.max(0) as usize;
                 let ch = channels_cb.load(Ordering::Relaxed).max(1);
@@ -99,7 +107,7 @@ impl AndroidAudioOutput {
         channels_atomic.store(actual_channels, Ordering::Release);
         let sample_rate = stream.sample_rate().max(8_000) as u32;
 
-        // Increase buffer size to 2x bursts for rock-solid power-saving playback.
+        // Larger burst buffer for ultra-efficient power-saving background playback.
         let burst = stream.frames_per_burst().max(128);
         let _ = stream.set_buffer_size_in_frames(burst * 4);
 
@@ -110,12 +118,17 @@ impl AndroidAudioOutput {
         Ok(Self {
             stream,
             sample_rate,
+            requested_rate: desired_sample_rate,
             disconnected,
         })
     }
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    pub fn requested_rate(&self) -> u32 {
+        self.requested_rate
     }
 
     pub fn is_disconnected(&self) -> bool {

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pure-Rust APK builder (zero Gradle, zero Kotlin/Java).
-# Produces an ultra-lightweight signed APK using cargo-ndk + aapt2 + zipalign + apksigner.
+# Ultra-lightweight Pure-Rust APK builder (zero Gradle, zero Kotlin, zero AndroidX).
+# Packages libpicoplay.so + tiny (~5 KB) ForegroundService classes.dex via cargo-ndk + javac + d8 + aapt2 + zipalign + apksigner.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ABI="${ABI:-arm64-v8a}"
@@ -27,7 +27,7 @@ fi
 
 OUT_DIR="$ROOT_DIR/target/apk/$ABI"
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/res_compiled" "$OUT_DIR/stage/lib/$ABI"
+mkdir -p "$OUT_DIR/res_compiled" "$OUT_DIR/stage/lib/$ABI" "$OUT_DIR/java_classes"
 
 if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
   export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
@@ -51,6 +51,20 @@ SO_PATH="$ROOT_DIR/target/$RUST_TARGET/release/libpicoplay.so"
 cp "$SO_PATH" "$OUT_DIR/stage/lib/$ABI/libpicoplay.so"
 ls -lh "$OUT_DIR/stage/lib/$ABI/libpicoplay.so"
 
+echo "==> Compiling tiny ForegroundService bridge (PicoMediaService -> classes.dex)..."
+javac --release 11 \
+  -classpath "$PLATFORM_JAR" \
+  -d "$OUT_DIR/java_classes" \
+  "$ROOT_DIR/android/java/dev/itszain/picoplay/PicoMediaService.java"
+
+"$BT_DIR/d8" \
+  --release \
+  --min-api "$API_LEVEL" \
+  --lib "$PLATFORM_JAR" \
+  --output "$OUT_DIR/stage" \
+  "$OUT_DIR/java_classes"/dev/itszain/picoplay/*.class
+ls -lh "$OUT_DIR/stage/classes.dex"
+
 echo "==> Compiling Android resources with aapt2..."
 "$BT_DIR/aapt2" compile --dir "$ROOT_DIR/android/res" -o "$OUT_DIR/res.zip"
 "$BT_DIR/aapt2" link \
@@ -59,8 +73,8 @@ echo "==> Compiling Android resources with aapt2..."
   -R "$OUT_DIR/res.zip" \
   -o "$OUT_DIR/unaligned.apk"
 
-echo "==> Packaging native library into APK..."
-(cd "$OUT_DIR/stage" && zip -9 -r "$OUT_DIR/unaligned.apk" lib)
+echo "==> Packaging native library and classes.dex into APK..."
+(cd "$OUT_DIR/stage" && zip -9 -r "$OUT_DIR/unaligned.apk" lib classes.dex)
 
 echo "==> Aligning APK..."
 "$BT_DIR/zipalign" -f 4 "$OUT_DIR/unaligned.apk" "$OUT_DIR/aligned.apk"

@@ -1,14 +1,28 @@
 use std::fs::File;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::codecs::CodecParameters;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
+
+static CODEC_REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+
+fn codec_registry() -> &'static CodecRegistry {
+    CODEC_REGISTRY.get_or_init(|| {
+        let mut reg = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut reg);
+        reg.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        reg
+    })
+}
 
 pub enum DecodeOutcome {
     Frames,
@@ -21,6 +35,7 @@ pub struct AudioDecoderSession {
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
     sample_rate: u32,
+    bits_per_sample: u16,
     channels: usize,
     time_base: Option<TimeBase>,
     duration_secs: f64,
@@ -61,6 +76,10 @@ impl AudioDecoderSession {
         };
 
         let sample_rate = audio_params.sample_rate.unwrap_or(44_100);
+        let bits_per_sample = audio_params
+            .bits_per_sample
+            .or(audio_params.bits_per_coded_sample)
+            .unwrap_or(16) as u16;
         let channels = audio_params
             .channels
             .as_ref()
@@ -83,7 +102,7 @@ impl AudioDecoderSession {
         };
 
         let decoder_opts = AudioDecoderOptions::default().gapless(true);
-        let decoder = symphonia::default::get_codecs()
+        let decoder = codec_registry()
             .make_audio_decoder(audio_params, &decoder_opts)
             .map_err(|e| format!("Failed to create audio decoder: {e}"))?;
 
@@ -92,6 +111,7 @@ impl AudioDecoderSession {
             decoder,
             track_id,
             sample_rate,
+            bits_per_sample,
             channels,
             time_base,
             duration_secs,
@@ -102,6 +122,10 @@ impl AudioDecoderSession {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    pub fn bits_per_sample(&self) -> u16 {
+        self.bits_per_sample
     }
 
     pub fn duration_secs(&self) -> f64 {
@@ -194,7 +218,6 @@ impl AudioDecoderSession {
                     return DecodeOutcome::Frames;
                 }
                 Err(Error::DecodeError(_)) | Err(Error::IoError(_)) => {
-                    // Skip corrupted packet cleanly without stopping playback.
                     continue;
                 }
                 Err(Error::ResetRequired) => {
@@ -208,8 +231,7 @@ impl AudioDecoderSession {
 }
 
 /// Pure-Rust streaming stereo resampler using cubic Hermite interpolation.
-/// Handles arbitrary sample-rate conversion and playback speed changes with
-/// minimal memory (~64 bytes of state) and zero external crates.
+/// Zero-copy 1:1 bypass when source rate matches device rate at 1.0x speed.
 pub struct StreamingResampler {
     history: [[f32; 2]; 4],
     primed: usize,
@@ -246,7 +268,7 @@ impl StreamingResampler {
 
         let step = (src_rate as f64 / dst_rate as f64) * (speed.clamp(0.25, 3.0) as f64);
 
-        // Fast path: exact 1:1 sample rate and 1.0x speed
+        // Bit-transparent fast path: exact 1:1 native sample rate & 1.0x speed
         if (step - 1.0).abs() < 1e-6 && self.phase == 0.0 {
             output.extend_from_slice(input);
             if input.len() >= 4 {
@@ -256,9 +278,6 @@ impl StreamingResampler {
             return;
         }
 
-        let mut idx = 0usize;
-        // Build a tiny virtual slice: [history..., input...]
-        // To avoid allocations, process using a 4-frame sliding window.
         let total_avail = self.primed + input.len();
         if total_avail < 4 {
             for &s in input {
@@ -285,9 +304,8 @@ impl StreamingResampler {
         }
 
         self.phase -= input.len() as f64;
-        while idx < input.len() {
-            self.push_history(input[idx]);
-            idx += 1;
+        for &s in input {
+            self.push_history(s);
         }
     }
 
@@ -335,7 +353,9 @@ mod tests {
     #[test]
     fn test_resampler_1_to_1_and_upsample() {
         let mut resampler = StreamingResampler::new();
-        let input: Vec<[f32; 2]> = (0..441).map(|i| [i as f32 / 441.0, -(i as f32 / 441.0)]).collect();
+        let input: Vec<[f32; 2]> = (0..441)
+            .map(|i| [i as f32 / 441.0, -(i as f32 / 441.0)])
+            .collect();
         let mut out = Vec::new();
 
         resampler.process(&input, 44100, 44100, 1.0, &mut out);

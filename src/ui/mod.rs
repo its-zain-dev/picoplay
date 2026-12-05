@@ -1,105 +1,101 @@
+pub mod icons;
 pub mod theme;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Button, CentralPanel, CornerRadius, Frame, Layout, Margin, Panel, RichText,
+    Align, Button, CentralPanel, Color32, CornerRadius, Frame, Layout, Margin, Panel, RichText,
     ScrollArea, Sense, Slider, Stroke, TextEdit, Vec2,
 };
 
 use crate::android;
-use crate::audio::{AudioEngine, AudioSnapshot};
+use crate::audio::{AudioEngine, AudioSnapshot, get_or_init_global_engine};
 use crate::library::scanner::{ScanEvent, default_scan_roots, scan_directories_async};
-use crate::library::{
-    FastRng, RepeatMode, TrackInfo, format_duration, group_by_folder, pick_next_index,
-    pick_prev_index,
-};
+use crate::library::{QualityTier, RepeatMode, TrackInfo, format_duration, group_by_folder};
+use icons::{IconKind, circle_icon_button, draw_now_playing_orb, draw_track_badge, interactive_seek_bar};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Songs,
     Folders,
-    Engine,
+    Audio,
 }
 
 pub struct PicoPlayApp {
-    engine: AudioEngine,
-    tracks: Vec<TrackInfo>,
+    engine: Arc<AudioEngine>,
     filtered_indices: Vec<usize>,
-    current_index: Option<usize>,
     selected_folder: Option<String>,
     search_query: String,
     active_tab: ActiveTab,
-
-    shuffle: bool,
-    repeat: RepeatMode,
-    rng: FastRng,
+    show_now_playing: bool,
 
     scan_rx: Option<Receiver<ScanEvent>>,
     is_scanning: bool,
     has_permission: bool,
-    permission_requested_once: bool,
     custom_path_input: String,
     extra_roots: Vec<PathBuf>,
 
-    last_finished_seq: u64,
     seeking_secs: Option<f64>,
     volume: f32,
     speed: f32,
-    status_note: Option<String>,
+    started_at: Instant,
+    insets_px: (f32, f32),
 }
 
 impl PicoPlayApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_theme(&cc.egui_ctx);
 
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x517c_c1b7_2722_0a95);
-
+        let engine = get_or_init_global_engine();
         let has_permission = android::has_audio_permission();
+        let insets_px = android::system_bar_insets_px();
+
         let mut app = Self {
-            engine: AudioEngine::new(),
-            tracks: Vec::new(),
+            engine,
             filtered_indices: Vec::new(),
-            current_index: None,
             selected_folder: None,
             search_query: String::new(),
             active_tab: ActiveTab::Songs,
-            shuffle: false,
-            repeat: RepeatMode::All,
-            rng: FastRng::from_seed(seed),
+            show_now_playing: false,
             scan_rx: None,
             is_scanning: false,
             has_permission,
-            permission_requested_once: false,
             custom_path_input: String::new(),
             extra_roots: Vec::new(),
-            last_finished_seq: 0,
             seeking_secs: None,
             volume: 1.0,
             speed: 1.0,
-            status_note: None,
+            started_at: Instant::now(),
+            insets_px,
         };
 
-        if app.has_permission {
+        let existing_count = app
+            .engine
+            .queue()
+            .lock()
+            .map(|q| q.tracks.len())
+            .unwrap_or(0);
+
+        if existing_count > 0 {
+            app.rebuild_filter();
+        } else if app.has_permission {
             app.start_scan();
         } else {
-            android::request_audio_permission();
-            app.permission_requested_once = true;
+            android::request_permissions();
         }
 
         app
     }
 
     fn start_scan(&mut self) {
-        self.tracks.clear();
+        if let Ok(mut q) = self.engine.queue().lock() {
+            q.tracks.clear();
+            q.current_index = None;
+        }
         self.filtered_indices.clear();
-        self.current_index = None;
-        self.status_note = None;
 
         let (tx, rx) = mpsc::channel();
         let roots = default_scan_roots(&self.extra_roots);
@@ -116,7 +112,9 @@ impl PicoPlayApp {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     ScanEvent::Batch(batch) => {
-                        self.tracks.extend(batch);
+                        if let Ok(mut q) = self.engine.queue().lock() {
+                            q.tracks.extend(batch);
+                        }
                         added = true;
                     }
                     ScanEvent::Finished(_count) => {
@@ -126,137 +124,204 @@ impl PicoPlayApp {
             }
         }
 
-        if added {
-            self.rebuild_filter();
-        }
         if finished {
             self.is_scanning = false;
             self.scan_rx = None;
-            self.tracks.sort_by(|a, b| {
-                a.title
-                    .to_ascii_lowercase()
-                    .cmp(&b.title.to_ascii_lowercase())
-            });
+            if let Ok(mut q) = self.engine.queue().lock() {
+                let current_path = q.current_track().map(|t| t.path);
+                q.tracks.sort_by(|a, b| {
+                    a.title
+                        .to_ascii_lowercase()
+                        .cmp(&b.title.to_ascii_lowercase())
+                });
+                if let Some(cp) = current_path {
+                    q.current_index = q.tracks.iter().position(|t| t.path == cp);
+                }
+            }
+            self.rebuild_filter();
+        } else if added {
             self.rebuild_filter();
         }
     }
 
     fn rebuild_filter(&mut self) {
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q_str = self.search_query.trim().to_ascii_lowercase();
         self.filtered_indices.clear();
-        for (idx, t) in self.tracks.iter().enumerate() {
+        let Ok(queue) = self.engine.queue().lock() else {
+            return;
+        };
+        for (idx, t) in queue.tracks.iter().enumerate() {
             if let Some(ref folder) = self.selected_folder {
                 if &t.folder != folder {
                     continue;
                 }
             }
-            if q.is_empty()
-                || t.title.to_ascii_lowercase().contains(&q)
-                || t.artist.to_ascii_lowercase().contains(&q)
-                || t.album.to_ascii_lowercase().contains(&q)
-                || t.folder.to_ascii_lowercase().contains(&q)
+            if q_str.is_empty()
+                || t.title.to_ascii_lowercase().contains(&q_str)
+                || t.artist.to_ascii_lowercase().contains(&q_str)
+                || t.album.to_ascii_lowercase().contains(&q_str)
+                || t.folder.to_ascii_lowercase().contains(&q_str)
             {
                 self.filtered_indices.push(idx);
             }
         }
     }
 
-    fn play_index(&mut self, index: usize) {
-        if let Some(track) = self.tracks.get(index) {
-            self.current_index = Some(index);
-            self.seeking_secs = None;
-            self.engine.play_track(track.path.clone());
+    fn safe_insets_pt(&self, ctx: &egui::Context) -> (f32, f32) {
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let top = (self.insets_px.0 / ppp).clamp(0.0, 56.0);
+        let bottom = (self.insets_px.1 / ppp).clamp(0.0, 56.0);
+        (top, bottom)
+    }
+
+    fn quality_pill(ui: &mut egui::Ui, track: &TrackInfo) {
+        match track.quality_tier() {
+            QualityTier::HiRes => {
+                Frame::new()
+                    .fill(theme::GOLD_HIRES_BG)
+                    .stroke(Stroke::new(0.8, theme::GOLD_HIRES))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("HI-RES")
+                                .size(9.5)
+                                .strong()
+                                .color(theme::GOLD_HIRES),
+                        );
+                    });
+            }
+            QualityTier::Lossless => {
+                Frame::new()
+                    .fill(theme::LOSSLESS_BG)
+                    .stroke(Stroke::new(0.8, theme::ACCENT))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("LOSSLESS")
+                                .size(9.5)
+                                .strong()
+                                .color(theme::ACCENT_BRIGHT),
+                        );
+                    });
+            }
+            QualityTier::Standard => {
+                ui.label(
+                    RichText::new(&track.format_label)
+                        .size(10.0)
+                        .color(theme::TEXT_FAINT),
+                );
+            }
         }
     }
 
-    fn play_next(&mut self) {
-        if let Some(next) = pick_next_index(
-            self.tracks.len(),
-            self.current_index,
-            self.repeat,
-            self.shuffle,
-            &mut self.rng,
-        ) {
-            self.play_index(next);
-        } else {
-            self.engine.stop();
-        }
-    }
-
-    fn play_prev(&mut self, snap: &AudioSnapshot) {
-        if snap.position_secs > 3.0 {
-            self.engine.seek_to(0.0);
-            return;
-        }
-        if let Some(prev) = pick_prev_index(self.tracks.len(), self.current_index, self.repeat) {
-            self.play_index(prev);
-        }
-    }
-
-    fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
+    fn draw_top_bar(&mut self, ui: &mut egui::Ui, top_inset: f32, total_tracks: usize) {
         Panel::top("picoplay_top_bar")
             .frame(
                 Frame::new()
                     .fill(theme::BG_OLED)
-                    .inner_margin(Margin::symmetric(14, 10)),
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: (10.0 + top_inset) as i8,
+                        bottom: 8,
+                    }),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("PicoPlay")
-                            .size(22.0)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new("RUST")
-                            .size(10.0)
-                            .strong()
-                            .color(theme::ACCENT_BRIGHT),
-                    );
+                    // Brand emblem + title
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("PicoPlay")
+                                    .size(24.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            Frame::new()
+                                .fill(theme::LOSSLESS_BG)
+                                .stroke(Stroke::new(0.8, theme::BORDER_GLOW))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("HI-RES")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(theme::ACCENT_BRIGHT),
+                                    );
+                                });
+                        });
+                        let subtitle = if self.is_scanning {
+                            format!("Scanning audio library... ({total_tracks})")
+                        } else {
+                            format!("{total_tracks} audio tracks")
+                        };
+                        ui.label(RichText::new(subtitle).size(11.5).color(theme::TEXT_MUTED));
+                    });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let scan_label = if self.is_scanning { "Scanning..." } else { "Scan" };
-                        if ui
-                            .add_enabled(!self.is_scanning, Button::new(scan_label))
-                            .clicked()
-                        {
+                        let scan_resp = circle_icon_button(
+                            ui,
+                            40.0,
+                            theme::BG_ELEVATED,
+                            Stroke::new(1.0, theme::BORDER_SUBTLE),
+                            if self.is_scanning {
+                                theme::ACCENT_BRIGHT
+                            } else {
+                                theme::TEXT_PRIMARY
+                            },
+                            IconKind::Refresh,
+                        );
+                        if scan_resp.clicked() && !self.is_scanning {
                             if android::has_audio_permission() {
                                 self.has_permission = true;
                                 self.start_scan();
                             } else {
-                                android::request_audio_permission();
+                                android::request_permissions();
                             }
                         }
                     });
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
-                    self.tab_pill(ui, ActiveTab::Songs, &format!("Songs ({})", self.tracks.len()));
-                    self.tab_pill(ui, ActiveTab::Folders, "Folders");
-                    self.tab_pill(ui, ActiveTab::Engine, "Engine");
-                });
+                // Segmented glass tab switcher
+                Frame::new()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(4))
+                    .show(ui, |ui| {
+                        let tab_w = ((ui.available_width() - 8.0) / 3.0).max(70.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            self.segmented_tab(ui, ActiveTab::Songs, "Songs", tab_w);
+                            self.segmented_tab(ui, ActiveTab::Folders, "Folders", tab_w);
+                            self.segmented_tab(ui, ActiveTab::Audio, "Audio", tab_w);
+                        });
+                    });
             });
     }
 
-    fn tab_pill(&mut self, ui: &mut egui::Ui, tab: ActiveTab, label: &str) {
+    fn segmented_tab(&mut self, ui: &mut egui::Ui, tab: ActiveTab, label: &str, width: f32) {
         let active = self.active_tab == tab;
         let fill = if active {
             theme::ACCENT
         } else {
-            theme::BG_ELEVATED
+            Color32::TRANSPARENT
         };
         let text_col = if active {
             theme::BG_OLED
         } else {
-            theme::TEXT_PRIMARY
+            theme::TEXT_MUTED
         };
         let btn = Button::new(RichText::new(label).size(13.5).strong().color(text_col))
             .fill(fill)
-            .corner_radius(CornerRadius::same(18))
-            .min_size(Vec2::new(72.0, 34.0));
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(width, 34.0));
         if ui.add(btn).clicked() {
             self.active_tab = tab;
         }
@@ -266,77 +331,110 @@ impl PicoPlayApp {
         theme::card_frame().show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("Audio Storage Permission Needed")
-                        .size(15.0)
+                    RichText::new("Audio & Notification Access")
+                        .size(15.5)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new(
-                        "Grant read access to audio files so PicoPlay can scan your Music and Downloads folders.",
+                        "Grant audio storage & notification permissions so PicoPlay can scan your music and keep playing in the background.",
                     )
                     .size(12.5)
                     .color(theme::TEXT_MUTED),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let btn = Button::new(
-                    RichText::new("Grant Permission")
+                    RichText::new("Grant Permissions")
                         .strong()
                         .color(theme::BG_OLED),
                 )
                 .fill(theme::ACCENT)
-                .min_size(Vec2::new(160.0, 40.0));
+                .corner_radius(CornerRadius::same(12))
+                .min_size(Vec2::new(165.0, 40.0));
                 if ui.add(btn).clicked() {
-                    android::request_audio_permission();
+                    android::request_permissions();
                 }
             });
         });
         ui.add_space(8.0);
     }
 
-    fn draw_songs_tab(&mut self, ui: &mut egui::Ui, snap: &AudioSnapshot) {
-        ui.horizontal(|ui| {
-            let search = TextEdit::singleline(&mut self.search_query)
-                .hint_text("Search title, artist, album...")
-                .desired_width(f32::INFINITY);
-            if ui.add(search).changed() {
-                self.rebuild_filter();
-            }
-        });
+    fn draw_songs_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &AudioSnapshot,
+        current_index: Option<usize>,
+        tracks_snapshot: &[TrackInfo],
+        time_secs: f64,
+    ) {
+        // Pill search bar
+        Frame::new()
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let clear_w = if self.search_query.is_empty() { 0.0 } else { 32.0 };
+                    let search = TextEdit::singleline(&mut self.search_query)
+                        .hint_text("Search songs, artists, albums...")
+                        .frame(Frame::NONE)
+                        .desired_width((ui.available_width() - clear_w).max(80.0));
+                    if ui.add(search).changed() {
+                        self.rebuild_filter();
+                    }
+                    if !self.search_query.is_empty() && ui.small_button("×").clicked() {
+                        self.search_query.clear();
+                        self.rebuild_filter();
+                    }
+                });
+            });
 
         if let Some(folder) = self.selected_folder.clone() {
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Folder: {folder}"))
-                        .size(12.5)
-                        .color(theme::ACCENT_BRIGHT),
-                );
-                if ui.small_button("Show All").clicked() {
-                    self.selected_folder = None;
-                    self.rebuild_filter();
-                }
+                Frame::new()
+                    .fill(theme::LOSSLESS_BG)
+                    .stroke(Stroke::new(0.8, theme::BORDER_GLOW))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Folder: {folder}"))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme::ACCENT_BRIGHT),
+                            );
+                            if ui.small_button("×").clicked() {
+                                self.selected_folder = None;
+                                self.rebuild_filter();
+                            }
+                        });
+                    });
             });
         }
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         if self.filtered_indices.is_empty() {
-            ui.add_space(24.0);
+            ui.add_space(36.0);
             ui.vertical_centered(|ui| {
                 let msg = if self.is_scanning {
                     "Scanning device audio files..."
                 } else if !self.has_permission {
                     "Waiting for audio storage permission."
                 } else {
-                    "No audio files found. Place MP3/FLAC/OGG/M4A/WAV files in Music or Downloads, or add a folder in Engine."
+                    "No audio tracks found.\nSupports FLAC, ALAC, WAV, AIFF, OPUS, OGG, M4A, AAC, MP3 (videos excluded)."
                 };
-                ui.label(RichText::new(msg).size(14.0).color(theme::TEXT_MUTED));
+                ui.label(RichText::new(msg).size(13.5).color(theme::TEXT_MUTED));
             });
             return;
         }
 
-        let row_height = 64.0;
+        let row_height = 70.0;
         let total_rows = self.filtered_indices.len();
         let mut clicked_index: Option<usize> = None;
 
@@ -345,11 +443,14 @@ impl PicoPlayApp {
             .show_rows(ui, row_height, total_rows, |ui, row_range| {
                 for row in row_range {
                     let track_idx = self.filtered_indices[row];
-                    let track = &self.tracks[track_idx];
-                    let is_current = self.current_index == Some(track_idx);
+                    let Some(track) = tracks_snapshot.get(track_idx) else {
+                        continue;
+                    };
+                    let is_current = current_index == Some(track_idx);
+                    let (art_accent, art_deep) = theme::track_accent_pair(&track.title);
 
                     let bg = if is_current {
-                        theme::BG_ACTIVE
+                        theme::BG_ACTIVE_ROW
                     } else {
                         theme::BG_SURFACE
                     };
@@ -362,29 +463,27 @@ impl PicoPlayApp {
                     let resp = Frame::new()
                         .fill(bg)
                         .stroke(stroke)
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(12, 8))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
-                            ui.set_min_height(44.0);
+                            ui.set_min_height(48.0);
                             ui.horizontal(|ui| {
-                                let icon = if is_current && snap.is_playing {
-                                    "▶"
-                                } else if is_current {
-                                    "⏸"
-                                } else {
-                                    "♪"
-                                };
-                                ui.label(
-                                    RichText::new(icon).size(18.0).color(if is_current {
-                                        theme::ACCENT_BRIGHT
-                                    } else {
-                                        theme::TEXT_FAINT
-                                    }),
+                                draw_track_badge(
+                                    ui,
+                                    44.0,
+                                    &track.initials(),
+                                    if is_current { theme::ACCENT_BRIGHT } else { art_accent },
+                                    art_deep,
+                                    is_current,
+                                    snap.is_playing,
+                                    time_secs,
+                                    snap.meter_rms,
                                 );
+
                                 ui.add_space(4.0);
 
                                 ui.vertical(|ui| {
-                                    ui.set_max_width((ui.available_width() - 68.0).max(80.0));
+                                    ui.set_max_width((ui.available_width() - 78.0).max(80.0));
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&track.title)
@@ -410,16 +509,16 @@ impl PicoPlayApp {
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(format_duration(track.duration_secs))
-                                                .size(12.5)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new(&track.format_label)
-                                                .size(10.0)
-                                                .color(theme::TEXT_FAINT),
-                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                            ui.label(
+                                                RichText::new(format_duration(track.duration_secs))
+                                                    .size(12.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                            Self::quality_pill(ui, track);
+                                        });
                                     });
                                 });
                             });
@@ -435,17 +534,17 @@ impl PicoPlayApp {
             });
 
         if let Some(idx) = clicked_index {
-            self.play_index(idx);
+            self.engine.play_index(idx);
         }
     }
 
-    fn draw_folders_tab(&mut self, ui: &mut egui::Ui) {
-        let grouped = group_by_folder(&self.tracks);
+    fn draw_folders_tab(&mut self, ui: &mut egui::Ui, tracks_snapshot: &[TrackInfo]) {
+        let grouped = group_by_folder(tracks_snapshot);
         if grouped.is_empty() {
-            ui.add_space(24.0);
+            ui.add_space(36.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("No folders indexed yet.")
+                    RichText::new("No audio folders indexed yet.")
                         .size(14.0)
                         .color(theme::TEXT_MUTED),
                 );
@@ -457,20 +556,33 @@ impl PicoPlayApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (folder, indices) in grouped {
+                    let (accent, deep) = theme::track_accent_pair(&folder);
                     let resp = theme::card_frame()
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("📁  {folder}"))
-                                        .size(15.0)
-                                        .strong()
-                                        .color(theme::TEXT_PRIMARY),
+                                draw_track_badge(
+                                    ui,
+                                    38.0,
+                                    "DIR",
+                                    accent,
+                                    deep,
+                                    false,
+                                    false,
+                                    0.0,
+                                    0.0,
                                 );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
                                     ui.label(
-                                        RichText::new(format!("{} tracks", indices.len()))
-                                            .size(12.5)
-                                            .color(theme::ACCENT_BRIGHT),
+                                        RichText::new(&folder)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{} songs", indices.len()))
+                                            .size(12.0)
+                                            .color(theme::TEXT_MUTED),
                                     );
                                 });
                             });
@@ -488,22 +600,23 @@ impl PicoPlayApp {
             });
     }
 
-    fn draw_engine_tab(&mut self, ui: &mut egui::Ui, snap: &AudioSnapshot) {
+    fn draw_audio_tab(&mut self, ui: &mut egui::Ui, snap: &AudioSnapshot, total_tracks: usize) {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 theme::card_frame().show(ui, |ui| {
                     ui.label(
-                        RichText::new("Playback Controls")
-                            .size(15.0)
+                        RichText::new("Audio Output & Speed")
+                            .size(15.5)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Volume").color(theme::TEXT_MUTED));
+                        ui.label(RichText::new("Gain").color(theme::TEXT_MUTED));
                         let mut vol_pct = (self.volume * 100.0).round();
+                        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(100.0);
                         if ui
                             .add(Slider::new(&mut vol_pct, 0.0..=150.0).suffix("%"))
                             .changed()
@@ -513,22 +626,25 @@ impl PicoPlayApp {
                         }
                     });
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Speed").color(theme::TEXT_MUTED));
                         for s in [0.75f32, 1.0, 1.25, 1.5] {
                             let active = (self.speed - s).abs() < 0.01;
-                            let btn = Button::new(RichText::new(format!("{s}x")).color(if active {
-                                theme::BG_OLED
-                            } else {
-                                theme::TEXT_PRIMARY
-                            }))
+                            let btn = Button::new(RichText::new(format!("{s}x")).strong().color(
+                                if active {
+                                    theme::BG_OLED
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                },
+                            ))
                             .fill(if active {
                                 theme::ACCENT
                             } else {
                                 theme::BG_ELEVATED
-                            });
+                            })
+                            .corner_radius(CornerRadius::same(10));
                             if ui.add(btn).clicked() {
                                 self.speed = s;
                                 self.engine.set_speed(s);
@@ -541,8 +657,8 @@ impl PicoPlayApp {
 
                 theme::card_frame().show(ui, |ui| {
                     ui.label(
-                        RichText::new("Add Custom Folder")
-                            .size(15.0)
+                        RichText::new("Add Custom Music Folder")
+                            .size(15.5)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
@@ -550,10 +666,13 @@ impl PicoPlayApp {
                     ui.horizontal(|ui| {
                         ui.add(
                             TextEdit::singleline(&mut self.custom_path_input)
-                                .hint_text("/storage/emulated/0/MyMusic")
-                                .desired_width(ui.available_width() - 80.0),
+                                .hint_text("/storage/emulated/0/HiResMusic")
+                                .desired_width((ui.available_width() - 78.0).max(100.0)),
                         );
-                        if ui.button("Add").clicked() {
+                        let add_btn = Button::new(RichText::new("Add").strong().color(theme::BG_OLED))
+                            .fill(theme::ACCENT)
+                            .corner_radius(CornerRadius::same(10));
+                        if ui.add(add_btn).clicked() {
                             let trimmed = self.custom_path_input.trim();
                             if !trimmed.is_empty() {
                                 let p = PathBuf::from(trimmed);
@@ -571,44 +690,50 @@ impl PicoPlayApp {
 
                 theme::card_frame().show(ui, |ui| {
                     ui.label(
-                        RichText::new("Lightweight Rust Engine Telemetry")
-                            .size(15.0)
+                        RichText::new("Hi-Res Rust Engine Telemetry")
+                            .size(15.5)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "• 100% Pure Rust (NativeActivity + Symphonia + AAudio + egui/glow)",
-                        )
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "• Sample Rate: {} Hz -> {} Hz device",
-                            snap.src_sample_rate, snap.device_sample_rate
-                        ))
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "• Lock-Free Ring Buffer: {:.0}% full",
-                            snap.buffer_fill_ratio * 100.0
-                        ))
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                    );
-                    ui.label(
-                        RichText::new(format!("• Indexed Tracks: {}", self.tracks.len()))
-                            .size(12.5)
-                            .color(theme::TEXT_MUTED),
-                    );
+                    let direct = snap.src_sample_rate > 0
+                        && snap.src_sample_rate == snap.device_sample_rate
+                        && (snap.speed - 1.0).abs() < 0.01;
+                    let path_mode = if direct {
+                        "Bit-Transparent Direct (1:1)"
+                    } else {
+                        "Cubic Hermite Resampler"
+                    };
+
+                    for (k, v) in [
+                        ("Audio Engine", "Pure Rust Symphonia + Opus + AAudio".to_string()),
+                        ("Background", "Foreground MediaService + MediaSession".to_string()),
+                        ("Signal Path", path_mode.to_string()),
+                        (
+                            "Sample Rate",
+                            format!(
+                                "{} Hz ({}-bit) -> {} Hz DAC",
+                                snap.src_sample_rate, snap.src_bits_per_sample, snap.device_sample_rate
+                            ),
+                        ),
+                        (
+                            "Ring Buffer",
+                            format!("{:.0}% lock-free SPSC", snap.buffer_fill_ratio * 100.0),
+                        ),
+                        ("Library", format!("{total_tracks} audio-only tracks")),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(k).size(12.5).color(theme::TEXT_FAINT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(v).size(12.5).color(theme::TEXT_PRIMARY));
+                            });
+                        });
+                    }
+
                     if let Some(ref err) = snap.last_error {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format!("Last Audio Notice: {err}"))
+                            RichText::new(format!("Notice: {err}"))
                                 .size(12.0)
                                 .color(theme::DANGER),
                         );
@@ -617,201 +742,480 @@ impl PicoPlayApp {
             });
     }
 
-    fn draw_player_dock(&mut self, ui: &mut egui::Ui, snap: &AudioSnapshot) {
-        let current_track = self.current_index.and_then(|i| self.tracks.get(i)).cloned();
-
-        Panel::bottom("picoplay_player_dock")
+    fn draw_mini_player(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &AudioSnapshot,
+        current_track: Option<&TrackInfo>,
+        bottom_inset: f32,
+        time_secs: f64,
+    ) {
+        Panel::bottom("picoplay_mini_player")
             .frame(
                 Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(14, 12)),
+                    .fill(theme::BG_OLED)
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 4,
+                        bottom: (10.0 + bottom_inset) as i8,
+                    }),
             )
             .show(ui, |ui| {
-                // Minimal live RMS meter bar (zero allocation)
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 3.0),
-                    Sense::hover(),
-                );
-                let painter = ui.painter();
-                painter.rect_filled(rect, CornerRadius::same(2), theme::BG_ELEVATED);
-                let level = (snap.meter_rms * 2.2).clamp(0.0, 1.0);
-                if level > 0.01 {
-                    let mut fill_rect = rect;
-                    fill_rect.set_width(rect.width() * level);
-                    painter.rect_filled(fill_rect, CornerRadius::same(2), theme::ACCENT_BRIGHT);
-                }
+                Frame::new()
+                    .fill(theme::BG_GLASS)
+                    .stroke(Stroke::new(1.0, theme::BORDER_GLOW))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        // Top slim progress line
+                        let total_dur = if snap.duration_secs > 0.0 {
+                            snap.duration_secs
+                        } else {
+                            current_track.map(|t| t.duration_secs).unwrap_or(0.0)
+                        };
+                        let progress = if total_dur > 0.0 {
+                            (snap.position_secs / total_dur).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 3.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(bar_rect, CornerRadius::same(2), theme::BG_ELEVATED);
+                        if progress > 0.002 {
+                            let mut filled = bar_rect;
+                            filled.set_width(bar_rect.width() * progress);
+                            ui.painter().rect_filled(filled, CornerRadius::same(2), theme::ACCENT_BRIGHT);
+                        }
 
-                ui.add_space(6.0);
+                        ui.add_space(8.0);
 
-                // Track info header
-                if let Some(ref track) = current_track {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width((ui.available_width() - 96.0).max(100.0));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.title)
-                                        .size(15.5)
-                                        .strong()
-                                        .color(theme::TEXT_PRIMARY),
+                        ui.horizontal(|ui| {
+                            // Left clickable info block -> expands Full Now Playing
+                            let info_w = (ui.available_width() - 104.0).max(80.0);
+                            let info_resp = ui
+                                .allocate_ui_with_layout(
+                                    Vec2::new(info_w, 46.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        if let Some(track) = current_track {
+                                            let (acc, deep) = theme::track_accent_pair(&track.title);
+                                            draw_track_badge(
+                                                ui,
+                                                42.0,
+                                                &track.initials(),
+                                                acc,
+                                                deep,
+                                                true,
+                                                snap.is_playing,
+                                                time_secs,
+                                                snap.meter_rms,
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.vertical(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&track.title)
+                                                            .size(14.5)
+                                                            .strong()
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(track.display_subtitle())
+                                                            .size(11.5)
+                                                            .color(theme::TEXT_MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        } else {
+                                            draw_track_badge(
+                                                ui,
+                                                42.0,
+                                                "PP",
+                                                theme::ACCENT,
+                                                theme::LOSSLESS_BG,
+                                                false,
+                                                false,
+                                                0.0,
+                                                0.0,
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new("Tap a song to play")
+                                                    .size(14.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        }
+                                    },
                                 )
-                                .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(track.display_subtitle())
-                                        .size(12.0)
-                                        .color(theme::TEXT_MUTED),
+                                .response
+                                .interact(Sense::click());
+
+                            if info_resp.clicked() && current_track.is_some() {
+                                self.show_now_playing = true;
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if circle_icon_button(
+                                    ui,
+                                    40.0,
+                                    theme::BG_ELEVATED,
+                                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                                    theme::TEXT_PRIMARY,
+                                    IconKind::Next,
                                 )
-                                .truncate(),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(track.spec_badge())
-                                    .size(10.5)
-                                    .color(theme::ACCENT_BRIGHT),
-                            );
+                                .clicked()
+                                {
+                                    self.engine.play_next(true);
+                                }
+
+                                let play_icon = if snap.is_playing {
+                                    IconKind::Pause
+                                } else {
+                                    IconKind::Play
+                                };
+                                if circle_icon_button(
+                                    ui,
+                                    44.0,
+                                    theme::ACCENT,
+                                    Stroke::NONE,
+                                    theme::BG_OLED,
+                                    play_icon,
+                                )
+                                .clicked()
+                                {
+                                    self.engine.toggle_playing();
+                                }
+                            });
                         });
                     });
-                } else {
-                    ui.label(
-                        RichText::new("Tap any song to play")
-                            .size(14.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                }
+            });
+    }
 
-                ui.add_space(4.0);
+    fn draw_now_playing_screen(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &AudioSnapshot,
+        current_track: Option<&TrackInfo>,
+        shuffle: bool,
+        repeat: RepeatMode,
+        top_inset: f32,
+        bottom_inset: f32,
+        time_secs: f64,
+    ) {
+        let Some(track) = current_track else {
+            self.show_now_playing = false;
+            return;
+        };
 
-                // Seek slider
-                let total_dur = if snap.duration_secs > 0.0 {
-                    snap.duration_secs
-                } else {
-                    current_track
-                        .as_ref()
-                        .map(|t| t.duration_secs)
-                        .unwrap_or(0.0)
-                };
-                let max_seek = total_dur.max(1.0);
-                let mut slider_val = self.seeking_secs.unwrap_or(snap.position_secs).min(max_seek);
+        let (art_accent, art_deep) = theme::track_accent_pair(&track.title);
+        let accent = if track.quality_tier() == QualityTier::HiRes {
+            theme::GOLD_HIRES
+        } else {
+            art_accent
+        };
 
+        CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BG_OLED)
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 20,
+                        top: (14.0 + top_inset) as i8,
+                        bottom: (16.0 + bottom_inset) as i8,
+                    }),
+            )
+            .show(ui, |ui| {
+                // Header row
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format_duration(slider_val))
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                    let slider_w = (ui.available_width() - 48.0).max(80.0);
-                    ui.spacing_mut().slider_width = slider_w;
-                    let resp = ui.add_enabled(
-                        current_track.is_some() && total_dur > 0.0,
-                        Slider::new(&mut slider_val, 0.0..=max_seek).show_value(false),
-                    );
-                    if resp.dragged() {
-                        self.seeking_secs = Some(slider_val);
+                    if circle_icon_button(
+                        ui,
+                        40.0,
+                        theme::BG_SURFACE,
+                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        theme::TEXT_PRIMARY,
+                        IconKind::ChevronDown,
+                    )
+                    .clicked()
+                    {
+                        self.show_now_playing = false;
                     }
-                    if resp.drag_stopped() {
-                        self.engine.seek_to(slider_val);
-                        self.seeking_secs = None;
-                    } else if resp.clicked() {
-                        self.engine.seek_to(slider_val);
-                    }
-                    ui.label(
-                        RichText::new(format_duration(total_dur))
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
+
+                    ui.with_layout(Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                        ui.label(
+                            RichText::new("NOW PLAYING")
+                                .size(11.5)
+                                .strong()
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(16.0);
+
+                // Centerpiece audio-reactive vinyl orb
+                let avail_w = ui.available_width();
+                let orb_size = (avail_w * 0.66).clamp(180.0, 260.0);
+                ui.vertical_centered(|ui| {
+                    draw_now_playing_orb(
+                        ui,
+                        orb_size,
+                        &track.initials(),
+                        &track.format_label,
+                        accent,
+                        art_deep,
+                        snap.is_playing,
+                        snap.meter_rms,
+                        time_secs,
+                    );
+
+                    ui.add_space(14.0);
+
+                    // Audiophile spec pill
+                    Frame::new()
+                        .fill(if track.quality_tier() == QualityTier::HiRes {
+                            theme::GOLD_HIRES_BG
+                        } else {
+                            theme::BG_SURFACE
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if track.quality_tier() == QualityTier::HiRes {
+                                theme::GOLD_HIRES
+                            } else {
+                                theme::BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(12, 5))
+                        .show(ui, |ui| {
+                            let tag = track.quality_tag();
+                            let text = if tag.is_empty() {
+                                track.spec_badge()
+                            } else {
+                                format!("{tag}  •  {}", track.spec_badge())
+                            };
+                            ui.label(
+                                RichText::new(text)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(if track.quality_tier() == QualityTier::HiRes {
+                                        theme::GOLD_HIRES
+                                    } else {
+                                        theme::ACCENT_BRIGHT
+                                    }),
+                            );
+                        });
+
+                    ui.add_space(14.0);
+
+                    // Title & Artist
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&track.title)
+                                .size(22.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(track.display_subtitle())
+                                .size(14.0)
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .truncate(),
                     );
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(18.0);
 
-                // Transport buttons centered
+                // Custom interactive seek bar
+                let total_dur = if snap.duration_secs > 0.0 {
+                    snap.duration_secs
+                } else {
+                    track.duration_secs
+                };
+                let shown_pos = self.seeking_secs.unwrap_or(snap.position_secs);
+                let seek_res = interactive_seek_bar(
+                    ui,
+                    shown_pos,
+                    total_dur,
+                    total_dur > 0.0,
+                    accent,
+                );
+                if let Some(d) = seek_res.dragging_secs {
+                    self.seeking_secs = Some(d);
+                }
+                if let Some(c) = seek_res.committed_secs {
+                    self.engine.seek_to(c);
+                    self.seeking_secs = None;
+                }
+
                 ui.horizontal(|ui| {
-                    let avail = ui.available_width();
-                    let pad = ((avail - 280.0) * 0.5).max(0.0);
+                    ui.label(
+                        RichText::new(format_duration(shown_pos))
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format_duration(total_dur))
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(18.0);
+
+                // Spacious circular transport controls
+                ui.horizontal(|ui| {
+                    let row_w = 44.0 + 50.0 + 68.0 + 50.0 + 44.0 + 4.0 * 12.0;
+                    let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     if pad > 0.0 {
                         ui.add_space(pad);
                     }
 
                     // Shuffle
-                    let shuf_col = if self.shuffle {
-                        theme::ACCENT_BRIGHT
-                    } else {
-                        theme::TEXT_MUTED
-                    };
-                    if ui
-                        .add(
-                            Button::new(RichText::new("SHF").size(12.0).strong().color(shuf_col))
-                                .min_size(Vec2::new(46.0, 42.0)),
-                        )
-                        .clicked()
-                    {
-                        self.shuffle = !self.shuffle;
-                    }
-
-                    // Previous
-                    if ui
-                        .add(
-                            Button::new(RichText::new("⏮").size(18.0))
-                                .min_size(Vec2::new(48.0, 44.0)),
-                        )
-                        .clicked()
-                    {
-                        self.play_prev(snap);
-                    }
-
-                    // Play / Pause
-                    let play_icon = if snap.is_playing { "⏸" } else { "▶" };
-                    let play_btn = Button::new(
-                        RichText::new(play_icon)
-                            .size(22.0)
-                            .strong()
-                            .color(theme::BG_OLED),
+                    if circle_icon_button(
+                        ui,
+                        44.0,
+                        if shuffle { theme::LOSSLESS_BG } else { Color32::TRANSPARENT },
+                        Stroke::new(
+                            1.0,
+                            if shuffle { theme::ACCENT } else { theme::BORDER_SUBTLE },
+                        ),
+                        if shuffle { theme::ACCENT_BRIGHT } else { theme::TEXT_MUTED },
+                        IconKind::Shuffle,
                     )
-                    .fill(theme::ACCENT)
-                    .corner_radius(CornerRadius::same(24))
-                    .min_size(Vec2::new(56.0, 48.0));
-                    if ui.add(play_btn).clicked() {
-                        if current_track.is_some() {
-                            self.engine.set_playing(!snap.is_playing);
-                        } else if let Some(&first_idx) = self.filtered_indices.first() {
-                            self.play_index(first_idx);
+                    .clicked()
+                    {
+                        if let Ok(mut q) = self.engine.queue().lock() {
+                            q.shuffle = !q.shuffle;
                         }
                     }
 
-                    // Next
-                    if ui
-                        .add(
-                            Button::new(RichText::new("⏭").size(18.0))
-                                .min_size(Vec2::new(48.0, 44.0)),
-                        )
-                        .clicked()
+                    // Prev
+                    if circle_icon_button(
+                        ui,
+                        50.0,
+                        theme::BG_SURFACE,
+                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        theme::TEXT_PRIMARY,
+                        IconKind::Prev,
+                    )
+                    .clicked()
                     {
-                        self.play_next();
+                        self.engine.play_prev();
+                    }
+
+                    // Hero Play / Pause
+                    let play_icon = if snap.is_playing {
+                        IconKind::Pause
+                    } else {
+                        IconKind::Play
+                    };
+                    if circle_icon_button(
+                        ui,
+                        68.0,
+                        accent,
+                        Stroke::NONE,
+                        theme::BG_OLED,
+                        play_icon,
+                    )
+                    .clicked()
+                    {
+                        self.engine.toggle_playing();
+                    }
+
+                    // Next
+                    if circle_icon_button(
+                        ui,
+                        50.0,
+                        theme::BG_SURFACE,
+                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        theme::TEXT_PRIMARY,
+                        IconKind::Next,
+                    )
+                    .clicked()
+                    {
+                        self.engine.play_next(true);
                     }
 
                     // Repeat
-                    let rep_label = match self.repeat {
-                        RepeatMode::Off => "OFF",
-                        RepeatMode::All => "ALL",
-                        RepeatMode::One => "1x",
-                    };
-                    let rep_col = if self.repeat == RepeatMode::Off {
-                        theme::TEXT_MUTED
-                    } else {
-                        theme::ACCENT_BRIGHT
-                    };
-                    if ui
-                        .add(
-                            Button::new(RichText::new(rep_label).size(12.0).strong().color(rep_col))
-                                .min_size(Vec2::new(46.0, 42.0)),
-                        )
-                        .clicked()
+                    let rep_active = repeat != RepeatMode::Off;
+                    if circle_icon_button(
+                        ui,
+                        44.0,
+                        if rep_active { theme::LOSSLESS_BG } else { Color32::TRANSPARENT },
+                        Stroke::new(
+                            1.0,
+                            if rep_active { theme::ACCENT } else { theme::BORDER_SUBTLE },
+                        ),
+                        if rep_active { theme::ACCENT_BRIGHT } else { theme::TEXT_MUTED },
+                        IconKind::Repeat(repeat),
+                    )
+                    .clicked()
                     {
-                        self.repeat = self.repeat.cycle();
+                        if let Ok(mut q) = self.engine.queue().lock() {
+                            q.repeat = q.repeat.cycle();
+                        }
                     }
+                });
+
+                ui.add_space(20.0);
+
+                // Compact quick volume & speed card
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Vol").size(12.0).color(theme::TEXT_MUTED));
+                        let mut vol_pct = (self.volume * 100.0).round();
+                        ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(80.0);
+                        if ui
+                            .add(Slider::new(&mut vol_pct, 0.0..=150.0).show_value(false))
+                            .changed()
+                        {
+                            self.volume = vol_pct / 100.0;
+                            self.engine.set_volume(self.volume);
+                        }
+                        ui.label(
+                            RichText::new(format!("{vol_pct:.0}%"))
+                                .size(11.5)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let next_speed = match (self.speed * 100.0).round() as i32 {
+                                75 => 1.0,
+                                100 => 1.25,
+                                125 => 1.5,
+                                _ => 0.75,
+                            };
+                            let spd_btn = Button::new(
+                                RichText::new(format!("{:.2}x", self.speed))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::ACCENT_BRIGHT),
+                            )
+                            .fill(theme::BG_ELEVATED)
+                            .corner_radius(CornerRadius::same(10));
+                            if ui.add(spd_btn).clicked() {
+                                self.speed = next_speed;
+                                self.engine.set_speed(self.speed);
+                            }
+                        });
+                    });
                 });
             });
     }
@@ -820,8 +1224,10 @@ impl PicoPlayApp {
 impl eframe::App for PicoPlayApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let (top_inset, bottom_inset) = self.safe_insets_pt(&ctx);
+        let time_secs = self.started_at.elapsed().as_secs_f64();
 
-        // Detect newly-granted Android runtime permission on resume.
+        // Detect newly granted Android permission on resume.
         let perm_now = android::has_audio_permission();
         if perm_now && !self.has_permission {
             self.has_permission = true;
@@ -833,40 +1239,73 @@ impl eframe::App for PicoPlayApp {
         self.poll_scanner();
 
         let snap = self.engine.snapshot();
-        if snap.track_finished_seq != self.last_finished_seq {
-            self.last_finished_seq = snap.track_finished_seq;
-            self.play_next();
+
+        // Take a lightweight snapshot of queue state for rendering this frame.
+        let (tracks_snapshot, current_index, current_track, shuffle, repeat) =
+            if let Ok(q) = self.engine.queue().lock() {
+                (
+                    q.tracks.clone(),
+                    q.current_index,
+                    q.current_track(),
+                    q.shuffle,
+                    q.repeat,
+                )
+            } else {
+                (Vec::new(), None, None, false, RepeatMode::All)
+            };
+
+        if self.show_now_playing && current_track.is_some() {
+            self.draw_now_playing_screen(
+                ui,
+                &snap,
+                current_track.as_ref(),
+                shuffle,
+                repeat,
+                top_inset,
+                bottom_inset,
+                time_secs,
+            );
+        } else {
+            self.draw_top_bar(ui, top_inset, tracks_snapshot.len());
+            self.draw_mini_player(ui, &snap, current_track.as_ref(), bottom_inset, time_secs);
+
+            CentralPanel::default()
+                .frame(
+                    Frame::new()
+                        .fill(theme::BG_OLED)
+                        .inner_margin(Margin::symmetric(14, 8)),
+                )
+                .show(ui, |ui| {
+                    if !self.has_permission {
+                        self.draw_permission_banner(ui);
+                    }
+
+                    match self.active_tab {
+                        ActiveTab::Songs => self.draw_songs_tab(
+                            ui,
+                            &snap,
+                            current_index,
+                            &tracks_snapshot,
+                            time_secs,
+                        ),
+                        ActiveTab::Folders => self.draw_folders_tab(ui, &tracks_snapshot),
+                        ActiveTab::Audio => {
+                            self.draw_audio_tab(ui, &snap, tracks_snapshot.len())
+                        }
+                    }
+                });
         }
 
-        self.draw_top_bar(ui);
-        self.draw_player_dock(ui, &snap);
-
-        CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(theme::BG_OLED)
-                    .inner_margin(Margin::symmetric(12, 8)),
-            )
-            .show(ui, |ui| {
-                if !self.has_permission {
-                    self.draw_permission_banner(ui);
-                }
-
-                match self.active_tab {
-                    ActiveTab::Songs => self.draw_songs_tab(ui, &snap),
-                    ActiveTab::Folders => self.draw_folders_tab(ui),
-                    ActiveTab::Engine => self.draw_engine_tab(ui, &snap),
-                }
-            });
-
         // Ultra-low-power reactive repaint scheduling:
-        // - While scanning: 120ms
-        // - While playing: 150ms (smooth progress & meter without burning GPU/battery)
-        // - When paused/idle: 0 repaints (complete CPU/GPU sleep)
+        // - Scanning: 120ms
+        // - Playing (Now Playing open): 60ms (~16 fps smooth visualizer & scrubber)
+        // - Playing (Browse mode): 140ms (gentle equalizer + progress bar)
+        // - Paused/Idle: 0 repaints (complete GPU/CPU sleep)
         if self.is_scanning {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else if snap.is_playing {
-            ctx.request_repaint_after(Duration::from_millis(150));
+            let ms = if self.show_now_playing { 60 } else { 140 };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
     }
 }
