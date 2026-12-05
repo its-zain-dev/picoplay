@@ -1,0 +1,50 @@
+[package]
+name = "picoplay"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-lightweight pure-Rust Android music player APK"
+license = "MIT"
+
+[lib]
+name = "picoplay"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "picoplay-desktop"
+path = "src/main.rs"
+
+[dependencies]
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts"] }
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "mp3",
+    "flac",
+    "ogg",
+    "vorbis",
+    "wav",
+    "pcm",
+    "aac",
+    "isomp4",
+    "all-meta",
+    "opt-simd",
+] }
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+winit = { version = "0.30.13", default-features = false, features = ["android-native-activity"] }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+ndk = { version = "0.9.0", features = ["audio", "api-level-28", "jni"] }
+ndk-context = "0.1.1"
+jni = "0.21"
+android_logger = "0.14"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
