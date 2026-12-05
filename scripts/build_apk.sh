@@ -35,7 +35,7 @@ if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
 fi
 
 echo "==> Building Rust cdylib ($ABI, API $API_LEVEL)..."
-cargo ndk -t "$ABI" -p "$API_LEVEL" build --release --lib
+cargo ndk -t "$ABI" --platform "$API_LEVEL" build --release --lib
 
 case "$ABI" in
   arm64-v8a)   RUST_TARGET="aarch64-linux-android" ;;
